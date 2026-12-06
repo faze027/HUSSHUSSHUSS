@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HUSS HUSS Tracker</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🙌</text></svg>">
+<meta name="description" content="Swing your arms in front of your webcam. Every swing = HUSS.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0b0d; overflow: hidden;
+               font-family: "Segoe UI", system-ui, sans-serif; color: #eee; }
+  #stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  canvas { max-width: 100vw; max-height: 100vh; display: block; }
+  video { display: none; }
+  #msg { position: fixed; inset: 0; display: grid; place-items: center; text-align: center;
+         padding: 24px; font-size: 18px; white-space: pre-line; pointer-events: none; }
+  #msg:empty { display: none; }
+  #hint { position: fixed; left: 50%; top: 18px; transform: translateX(-50%);
+          background: rgba(20, 20, 20, .9); border-left: 3px solid #ffd23f;
+          padding: 10px 18px; font-weight: 600; font-size: 15px; cursor: pointer;
+          animation: pulse 1.6s ease-in-out infinite; }
+  #hint[hidden] { display: none; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  @media (prefers-reduced-motion: reduce) { #hint { animation: none; } }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1280" height="720"></canvas></div>
+<video id="video" playsinline muted></video>
+<!-- background song: a plain <audio> element also works on file:// -->
+<audio id="music" loop preload="auto"></audio>
+<!-- embedded copy of the HUSS sound, used when the .mp3 can't be fetched (file://) -->
+<script src="sounds/huss-data.js"></script>
+<div id="msg">Loading hand tracker…</div>
+<div id="hint" hidden>🔊 Click anywhere to turn on sound</div>
+
+<script type="module">
+// Pinned version so a future library update can't break the site
+const MP_VERSION = "1.3.0";
+const { FilesetResolver, HandLandmarker } =
+  await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/+esm`);
+
+// ============================ SETTINGS =====================================
+// Paths are relative, so this works at the site root or in any subfolder.
+const HUSS_FILE   = "sounds/huss.mp3";            // "huss huss huss" with no music
+const MUSIC_FILE  = "sounds/music.mp3";           // background song (loops)
+const MODEL_FILE  = "models/hand_landmarker.task";
+// used if the local model can't be loaded (e.g. page opened by double-clicking)
+const MODEL_URL_ONLINE = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
+const TRIGGER_SPEED = 2.2;   // hand-widths per second needed for a swing
+const REARM_SPEED   = 1.0;   // slowing below this re-arms the next HUSS
+const COOLDOWN      = 0.09;  // seconds between HUSSes from the same hand
+const POP_LIFETIME  = 1.1;   // seconds a HUSS stays on screen
+const MUSIC_VOLUME  = 0.45;  // background song volume (0-1)
+const MUSIC_DUCK    = 0.6;   // music dips to this fraction under each HUSS
+let   SWAP_HANDS    = false; // press H if Left/Right labels are backwards
+// ============================================================================
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("video");
+const msgEl = document.getElementById("msg");
+const hintEl = document.getElementById("hint");
+const setMsg = (t) => (msgEl.textContent = t);
+
+// ----------------------------- AUDIO ---------------------------------------
+let actx, master, hussGain, hussPieces = [], nextPiece = 0;
+let muted = false, musicOn = true, musicVol = MUSIC_VOLUME, activeHuss = 0;
+const musicEl = document.getElementById("music");
+musicEl.src = MUSIC_FILE;
+musicEl.volume = 0;
+
+async function loadHussBytes() {
+  if (location.protocol !== "file:") {   // file:// blocks fetch -> use the embedded copy
+    try {
+      const res = await fetch(HUSS_FILE);
+      if (res.ok) return await res.arrayBuffer();
+    } catch { /* fall through to embedded copy */ }
+  }
+  if (!window.HUSS_MP3_BASE64) throw new Error("HUSS sound not found");
+  const bin = atob(window.HUSS_MP3_BASE64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+// Cut "huss huss huss" into single HUSSes: find loud onsets, cut until the
+// next one / silence, keep only pieces that contain the "ss" hiss.
+function splitHuss(buf) {
+  const sr = buf.sampleRate, a = buf.getChannelData(0);
+  const win = Math.round(0.01 * sr), n = Math.floor(a.length / win);
+  const env = new Float32Array(n), zcr = new Float32Array(n);
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let s = 0, z = 0;
+    for (let j = 0; j < win; j++) {
+      const v = a[i * win + j]; s += v * v;
+      if (j && Math.sign(v) !== Math.sign(a[i * win + j - 1])) z++;
+    }
+    env[i] = Math.sqrt(s / win); zcr[i] = z / win; peak = Math.max(peak, env[i]);
+  }
+  for (let i = 0; i < n; i++) env[i] /= peak || 1;
+  const sorted = Array.from(env).sort((x, y) => x - y);
+  const quiet = Math.max(0.02, sorted[Math.floor(n * 0.2)] * 2);
+  const onsets = []; let low = true;
+  for (let i = 0; i < n; i++) {
+    if (env[i] < 0.3) low = true;
+    else if (env[i] > 0.45 && low) { onsets.push(i); low = false; }
+  }
+  const pieces = [];
+  onsets.forEach((o, k) => {
+    let end = k + 1 < onsets.length ? onsets[k + 1] : n;
+    for (let q = o; q < end; q++) {
+      let allQuiet = true;
+      for (let r = q; r < Math.min(end, q + 5); r++) if (env[r] >= quiet) { allQuiet = false; break; }
+      if (allQuiet) { end = q; break; }
+    }
+    let hiss = 0;
+    for (let i = o; i < end; i++) if (zcr[i] > 0.25 && env[i] > 0.05) hiss++;
+    if (end - o >= 8 && hiss >= 3) {
+      const s0 = Math.max(0, (o - 1) * win), s1 = end * win;
+      const out = actx.createBuffer(buf.numberOfChannels, s1 - s0, sr);
+      const fade = Math.min(s1 - s0, Math.round(0.015 * sr));
+      for (let c = 0; c < buf.numberOfChannels; c++) {
+        const d = buf.getChannelData(c).slice(s0, s1);
+        for (let i = 0; i < fade; i++) d[d.length - 1 - i] *= i / fade;  // click-free end
+        out.copyToChannel(d, c);
+      }
+      pieces.push(out);
+    }
+  });
+  return pieces.length >= 2 ? pieces : [buf];
+}
+
+async function setupAudio() {
+  actx = new AudioContext({ latencyHint: "interactive" });
+  master = actx.createGain(); master.connect(actx.destination);
+  const comp = actx.createDynamicsCompressor();          // keeps overlaps from clipping
+  comp.connect(master);
+  hussGain = actx.createGain(); hussGain.gain.value = 0.9; hussGain.connect(comp);
+  try {
+    hussPieces = splitHuss(await actx.decodeAudioData(await loadHussBytes()));
+  } catch (e) { console.warn(e); }
+  console.log(`HUSS: ${hussPieces.length} sounds`);
+}
+
+// Browsers keep audio paused until the user clicks/taps/presses a key once.
+function audioRunning() { return actx && actx.state === "running" && !musicEl.paused; }
+function unlockAudio() {
+  if (!actx) return;
+  Promise.allSettled([actx.resume(), musicEl.play()])
+    .then(() => { if (audioRunning()) hintEl.hidden = true; });
+}
+["pointerdown", "keydown", "touchstart"].forEach((ev) => addEventListener(ev, unlockAudio));
+
+// background song volume: follows mute / on-off / volume, dips under HUSSes
+function musicTarget() { return muted || !musicOn ? 0 : musicVol * (activeHuss ? MUSIC_DUCK : 1); }
+function updateMusicGain() {}           // volume is eased toward the target every frame
+function easeMusic(dt) {
+  const v = musicEl.volume + (musicTarget() - musicEl.volume) * Math.min(1, dt * 20);
+  musicEl.volume = Math.min(1, Math.max(0, v));
+}
+
+function playHuss() {
+  if (!hussPieces.length || muted || actx.state !== "running") return;
+  const buf = hussPieces[nextPiece];
+  nextPiece = (nextPiece + 1) % hussPieces.length;    // huss, huss, huss... in order
+  const src = actx.createBufferSource();
+  src.buffer = buf;
+  if (hussPieces.length === 1) src.playbackRate.value = 0.94 + Math.random() * 0.14;
+  src.connect(hussGain);
+  src.start();                                        // every swing plays, overlaps freely
+  activeHuss++; updateMusicGain();
+  src.onended = () => { activeHuss--; updateMusicGain(); };
+}
+
+// ----------------------------- GRAPHICS ------------------------------------
+const hsl = (h, s = 100, l = 55) => `hsl(${((h % 1) + 1) % 1 * 360} ${s}% ${l}%)`;
+
+function renderHuss(hue, size) {
+  const font = `${size}px Impact, "Arial Black", "Anton", sans-serif`;
+  const m = document.createElement("canvas").getContext("2d");
+  m.font = font;
+  const tw = m.measureText("HUSS").width, pad = size * 0.45;
+  const c = document.createElement("canvas");
+  c.width = Math.ceil(tw + pad * 2); c.height = Math.ceil(size * 1.05 + pad * 2);
+  const g = c.getContext("2d");
+  g.font = font; g.textAlign = "center"; g.textBaseline = "middle";
+  const x = c.width / 2, y = c.height / 2 + size * 0.04;
+  const stroke = Math.max(6, size / 11);
+  // glow + dark outline
+  g.lineJoin = "round"; g.lineWidth = stroke * 2;
+  g.shadowColor = hsl(hue + 0.05, 100, 60); g.shadowBlur = size / 4;
+  g.strokeStyle = hsl(hue + 0.6, 50, 9);
+  g.strokeText("HUSS", x, y); g.strokeText("HUSS", x, y);
+  g.shadowBlur = 0;
+  // three-colour gradient fill
+  const top = y - size / 2, bot = y + size / 2;
+  const grad = g.createLinearGradient(0, top, 0, bot);
+  grad.addColorStop(0, hsl(hue, 100, 58));
+  grad.addColorStop(0.5, hsl(hue + 0.09, 100, 55));
+  grad.addColorStop(1, hsl(hue + 0.18, 100, 50));
+  g.fillStyle = grad; g.fillText("HUSS", x, y);
+  // glossy shine band
+  g.globalCompositeOperation = "source-atop";
+  const shine = g.createLinearGradient(0, top, 0, bot);
+  shine.addColorStop(0.15, "rgba(255,255,255,0)");
+  shine.addColorStop(0.33, "rgba(255,255,255,0.5)");
+  shine.addColorStop(0.5, "rgba(255,255,255,0)");
+  g.fillStyle = shine; g.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+const easeOutBack = (x, k = 2.2) => { x = Math.min(Math.max(x, 0), 1) - 1; return 1 + (k + 1) * x ** 3 + k * x ** 2; };
+
+class Pop {
+  constructor(x, y, hue, now) {
+    this.sprite = renderHuss(hue, 140 + Math.random() * 40);
+    Object.assign(this, { x, y, born: now,
+      angle: (Math.random() * 30 - 15) * Math.PI / 180,
+      spin: (Math.random() * 24 - 12) * Math.PI / 180,
+      drift: Math.random() * 140 - 70 });
+  }
+  draw(now) {
+    const age = now - this.born, k = age / POP_LIFETIME;
+    if (k >= 1) return false;
+    const scale = 0.25 + 0.75 * easeOutBack(age / 0.28);
+    const alpha = k < 0.65 ? 1 : 1 - ((k - 0.65) / 0.35) ** 1.5;
+    const rise = 110 * (1 - (1 - k) ** 2);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(this.x + this.drift * k, this.y - rise);
+    ctx.rotate(this.angle + this.spin * k);
+    ctx.scale(scale, scale);
+    ctx.drawImage(this.sprite, -this.sprite.width / 2, -this.sprite.height / 2);
+    ctx.restore();
+    return true;
+  }
+}
+
+let particles = [], rings = [];
+function burst(x, y, hue, now) {
+  for (let i = 0; i < 28; i++) {
+    const a = Math.random() * Math.PI * 2, v = 250 + Math.random() * 500;
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 200, born: now,
+      life: 0.4 + Math.random() * 0.4, color: hsl(hue + Math.random() * 0.37 - 0.12, 100, 62),
+      size: 3 + Math.random() * 4 });
+  }
+  rings.push({ x, y, born: now, color: hsl(hue, 90, 60) });
+}
+function drawParticles(now, dt) {
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";              // additive glow
+  particles = particles.filter((p) => {
+    const age = now - p.born; if (age > p.life) return false;
+    const damp = Math.pow(0.93, dt * 60);
+    p.vx *= damp; p.vy = p.vy * damp + 900 * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    const f = 1 - age / p.life, r = Math.max(1, p.size * f);
+    ctx.globalAlpha = f; ctx.fillStyle = ctx.strokeStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 1; ctx.beginPath();
+    ctx.moveTo(p.x - r * 2, p.y); ctx.lineTo(p.x + r * 2, p.y);
+    ctx.moveTo(p.x, p.y - r * 2); ctx.lineTo(p.x, p.y + r * 2); ctx.stroke();
+    return true;
+  });
+  rings = rings.filter((r) => {
+    const age = now - r.born; if (age > 0.35) return false;
+    const f = age / 0.35;
+    ctx.globalAlpha = 1 - f; ctx.strokeStyle = r.color; ctx.lineWidth = Math.max(1, 10 * (1 - f));
+    ctx.beginPath(); ctx.arc(r.x, r.y, 40 + 220 * f, 0, Math.PI * 2); ctx.stroke();
+    return true;
+  });
+  ctx.restore();
+}
+
+function hudBox(x, y, text, accent = "#78dc78", size = 15) {
+  ctx.font = `600 ${size}px "Segoe UI", system-ui, sans-serif`;
+  const w = ctx.measureText(text).width + 22, h = size + 16;
+  ctx.fillStyle = "rgba(20,20,20,0.92)"; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = accent; ctx.fillRect(x, y, 3, h);
+  ctx.fillStyle = "#ebebeb"; ctx.textBaseline = "middle"; ctx.fillText(text, x + 11, y + h / 2 + 1);
+}
+
+function cornerBox(x0, y0, x1, y1, color, label) {
+  ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  const L = Math.max(10, (x1 - x0) / 8);
+  ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.beginPath();
+  for (const [cx, cy, dx, dy] of [[x0, y0, 1, 1], [x1, y0, -1, 1], [x0, y1, 1, -1], [x1, y1, -1, -1]]) {
+    ctx.moveTo(cx + dx * L, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy * L);
+  }
+  ctx.stroke();
+  hudBox(x0, Math.max(0, y0 - 38), label, color);
+}
+
+// ----------------------------- SWING DETECTION -----------------------------
+// A HUSS fires when the hand moves fast AND it either slowed down since the
+// last HUSS or is now moving the opposite way -> back-and-forth = every swing.
+class HandState {
+  constructor() { Object.assign(this, { pos: null, t: 0, vx: 0, vy: 0, speed: 0,
+    armed: true, lastFire: -1, fireDir: null, seen: -1, box: null, target: null }); }
+  update(pos, size, t) {
+    if (this.pos && t - this.t < 0.25) {
+      const dt = Math.max(1e-3, t - this.t), s = Math.max(size, 1);
+      const vx = (pos[0] - this.pos[0]) / s / dt, vy = (pos[1] - this.pos[1]) / s / dt;
+      this.vx = 0.4 * this.vx + 0.6 * vx; this.vy = 0.4 * this.vy + 0.6 * vy;
+      this.speed = Math.hypot(this.vx, this.vy);
+    } else { this.vx = this.vy = this.speed = 0; }
+    this.pos = pos; this.t = t; this.seen = t;
+  }
+  checkSwing(t, trigger) {
+    if (this.speed < REARM_SPEED) this.armed = true;
+    else if (this.fireDir) {
+      const ux = this.vx / this.speed, uy = this.vy / this.speed;
+      if (ux * this.fireDir[0] + uy * this.fireDir[1] < -0.2) this.armed = true;
+    }
+    if (this.armed && this.speed > trigger && t - this.lastFire > COOLDOWN) {
+      this.armed = false; this.lastFire = t;
+      this.fireDir = [this.vx / this.speed, this.vy / this.speed];
+      return true;
+    }
+    return false;
+  }
+}
+
+// ----------------------------- MAIN ----------------------------------------
+// index.html?demo = no camera; a fake hand swings by itself (for testing)
+const DEMO = new URLSearchParams(location.search).has("demo");
+let landmarker;
+const hands = { Left: new HandState(), Right: new HandState() };
+let pops = [], count = 0, best = 0, trigger = TRIGGER_SPEED, hue = Math.random();
+let lastVideoTime = -1, prev = performance.now() / 1000, fps = 30;
+
+async function start() {
+  const audioReady = setupAudio().catch((e) => console.warn("Audio:", e));
+  try {
+    if (!DEMO) {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+        throw new Error("The camera only works over https:// or on localhost.\n" +
+          "Open this page from your GitHub Pages URL (or a local server), not by double-clicking the file.");
+      setMsg("Loading hand tracker…");
+      const vision = await FilesetResolver.forVisionTasks(
+        `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`);
+      const opts = (path, delegate) => ({ baseOptions: { modelAssetPath: path, delegate },
+        runningMode: "VIDEO", numHands: 2, minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
+      // try local model first, then Google's copy; GPU first, then CPU
+      const paths = location.protocol === "file:" ? [MODEL_URL_ONLINE] : [MODEL_FILE, MODEL_URL_ONLINE];
+      const tries = ["GPU", "CPU"].flatMap((d) => paths.map((p) => [p, d]));
+      let lastErr;
+      for (const [path, delegate] of tries) {
+        try { landmarker = await HandLandmarker.createFromOptions(vision, opts(path, delegate)); break; }
+        catch (e) { lastErr = e; console.warn(`Model ${path} (${delegate}) failed:`, e); }
+      }
+      if (!landmarker) throw new Error("Couldn't load the hand tracker. Check your internet connection.\n" + (lastErr?.message || ""));
+
+      setMsg("Allow camera access to start…");
+      try {
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 }, facingMode: "user" },
+          audio: false });
+      } catch (e) {
+        throw new Error(`Camera blocked or not found (${e.name}).\n` +
+          "Allow camera access in the address bar and reload the page.");
+      }
+      await video.play();
+      canvas.width = video.videoWidth || 1280; canvas.height = video.videoHeight || 720;
+    }
+    setMsg("");
+    await audioReady;
+    unlockAudio();                                   // works if the browser already allows sound
+    setTimeout(() => { if (!audioRunning()) hintEl.hidden = false; }, 300);
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    setMsg("⚠ " + e.message);
+  }
+}
+
+function fireHuss(cx, cy, now, W, H) {
+  count++;
+  hue = (hue + 0.38 + Math.random() * 0.12 - 0.06) % 1;    // always a new colour
+  const px = Math.min(Math.max(cx + Math.random() * 140 - 70, 220), W - 220);
+  const py = Math.min(Math.max(cy - 50 + Math.random() * 80 - 50, 110), H - 110);
+  pops.push(new Pop(px, py, hue, now));
+  burst(cx, cy, hue, now);
+  playHuss();
+}
+
+function loop() {
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.1, now - prev); prev = now;
+  fps = 0.9 * fps + 0.1 / Math.max(dt, 1e-3);
+  easeMusic(dt);
+  const W = canvas.width, H = canvas.height;
+
+  if (DEMO) {
+    // fake hand swinging left-right, about 3 swings per second
+    const bg = ctx.createRadialGradient(W / 2, H / 2, 50, W / 2, H / 2, W * 0.7);
+    bg.addColorStop(0, "#2a2a33"); bg.addColorStop(1, "#0d0d10");
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    const cx = W / 2 + 280 * Math.sin(now * Math.PI * 1.5), cy = H / 2 + 40 * Math.sin(now * 3);
+    const st = hands.Right;
+    st.update([cx, cy], 150, now);
+    st.target = [cx - 80, cy - 90, cx + 80, cy + 90];
+    ctx.fillStyle = "rgba(255,220,190,0.25)";
+    ctx.beginPath(); ctx.ellipse(cx, cy, 60, 75, 0, 0, Math.PI * 2); ctx.fill();
+    if (st.checkSwing(now, trigger)) fireHuss(cx, cy, now, W, H);
+  } else {
+    // mirrored camera image (selfie view)
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, W, H); ctx.restore();
+  }
+
+  // hand tracking on each new camera frame
+  if (!DEMO && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, performance.now());
+    const hd = res.handedness || res.handednesses || [];
+    res.landmarks.forEach((lms, i) => {
+      let label = hd[i]?.[0]?.categoryName || "Right";
+      if (SWAP_HANDS) label = label === "Left" ? "Right" : "Left";
+      const xs = lms.map((p) => (1 - p.x) * W), ys = lms.map((p) => p.y * H);  // mirror x
+      const ids = [0, 5, 9, 13, 17];
+      const cx = ids.reduce((s, j) => s + xs[j], 0) / 5, cy = ids.reduce((s, j) => s + ys[j], 0) / 5;
+      const size = Math.hypot(xs[5] - xs[17], ys[5] - ys[17]) * 2.2;
+      const st = hands[label] || (hands[label] = new HandState());
+      st.update([cx, cy], size, now);
+      st.target = [Math.min(...xs) - 15, Math.min(...ys) - 15, Math.max(...xs) + 15, Math.max(...ys) + 15];
+      if (st.checkSwing(now, trigger)) fireHuss(cx, cy, now, W, H);
+    });
+  }
+  if (pops.length > 14) pops = pops.slice(-14);
+
+  // smoothed hand boxes
+  let speed = 0;
+  for (const [label, st] of Object.entries(hands)) {
+    if (!st.target || now - st.seen > 0.3) { st.box = null; continue; }
+    if (!st.box) st.box = [...st.target];
+    else { const k = Math.min(1, dt * 18); st.box = st.box.map((v, i) => v + (st.target[i] - v) * k); }
+    cornerBox(...st.box, label === "Left" ? "#78e682" : "#be8cf0", label);
+    speed = Math.max(speed, st.speed); best = Math.max(best, st.speed);
+  }
+
+  drawParticles(now, dt);
+  pops = pops.filter((p) => p.draw(now));
+
+  // HUD
+  const accent = hsl(hue, 100, 60);
+  hudBox(20, 20, `HUSS TRACKING   /   ${Math.round(fps)} FPS`);
+  hudBox(20, 62, `HUSS ${String(count).padStart(2, "0")}   /   BEST ${best.toFixed(1)}   /   SENS ${trigger.toFixed(1)}${muted ? "   /   MUTED" : ""}`, accent);
+  const mx = 20, my = H - 60, mw = 280;
+  hudBox(mx, my - 40, "HAND SPEED", accent, 13);
+  ctx.fillStyle = "#282828"; ctx.fillRect(mx, my, mw, 18);
+  const fill = Math.min(1, speed / (trigger * 1.6)) * mw;
+  const mg = ctx.createLinearGradient(mx, 0, mx + mw, 0);
+  mg.addColorStop(0, hsl(hue)); mg.addColorStop(1, hsl(hue + 0.5));
+  ctx.fillStyle = mg; ctx.fillRect(mx, my, fill, 18);
+  ctx.fillStyle = "#fff"; ctx.fillRect(mx + mw / 1.6 - 1, my - 4, 2, 26);
+  hudBox(mx + mw + 20, my - 8,
+    `M MUTE / B MUSIC ${musicOn ? "ON" : "OFF"} / [ ] VOL ${Math.round(musicVol * 100)}% / +/- SENS / R RESET / H SWAP HANDS / F FULLSCREEN`, "#78dc78", 13);
+
+  requestAnimationFrame(loop);
+}
+
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "m") { muted = !muted; updateMusicGain(); }
+  else if (k === "b") { musicOn = !musicOn; updateMusicGain(); }
+  else if (k === "[") { musicVol = Math.max(0, musicVol - 0.05); updateMusicGain(); }
+  else if (k === "]") { musicVol = Math.min(1, musicVol + 0.05); updateMusicGain(); }
+  else if (k === "+" || k === "=") trigger = Math.max(0.6, trigger - 0.2);
+  else if (k === "-" || k === "_") trigger = Math.min(8, trigger + 0.2);
+  else if (k === "r") { count = 0; best = 0; }
+  else if (k === "h") SWAP_HANDS = !SWAP_HANDS;
+  else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+});
+
+start();
+</script>
+</body>
+</html>
